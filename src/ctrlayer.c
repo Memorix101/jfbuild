@@ -82,9 +82,13 @@ void aptHookFunc(APT_HookType hookType, void *param)
 			backlightEnable(false,GSPLCD_SCREEN_BOTTOM);
 			break;
 		case APTHOOK_ONEXIT:
-		/* doet niks? */
-            backlightEnable(true,GSPLCD_SCREEN_BOTTOM);
-            gQuitGame = true;
+			// IMPORTANT: do NOT touch GSPLCD/backlight here. This hook runs
+			// inside aptMainLoop() while the GSP right is being handed back to
+			// the system; calling gspLcdInit()/PowerOnBacklight() at this point
+			// can deadlock, so the hook never returns and the console stays
+			// stuck on "closing software". Just flag the quit; the actual
+			// termination happens from handleevents() (a safe context).
+			gQuitGame = true;
 			quitevent = 1;
 			break;
 		default:
@@ -143,6 +147,12 @@ int main(int argc, char *argv[])
 	gfxSet3D(false);
 	consoleInit(GFX_BOTTOM, NULL);
 
+	// gfxInit() (unlike gfxInitDefault()) does not register gfxExit() via atexit.
+	// Without it the GSP/GPU rights are never released on exit, so closing the
+	// app from the HOME menu hangs forever at "closing software". Register it so
+	// it runs on every exit path (return from main and QuitGame()->exit(0)).
+	atexit(gfxExit);
+
 	framebuffer = malloc( 400 * 240 );
 
 	fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
@@ -156,7 +166,7 @@ int main(int argc, char *argv[])
 //    {
         r = app_main(_buildargc, (char const * const*)_buildargv);
 //    }
-	return;
+	return r;
 }
 
 //
@@ -773,7 +783,17 @@ int handleevents(void)
 {
 	int rv = 0;
 
-    aptMainLoop();
+    if (!aptMainLoop())
+    {
+        // HOME menu -> Close. The system is shutting us down. Terminate now,
+        // from this safe context (not from inside the APT hook). exit() runs
+        // the registered atexit(gfxExit) and then libctru's aptExit(), which
+        // releases the applet cleanly. Falling through to the game's own slow
+        // shutdown path can block and hang on "closing software".
+        gQuitGame = true;
+        quitevent = 1;
+        exit(0);
+    }
     svcSleepThread(1);
 
     hidScanInput();
